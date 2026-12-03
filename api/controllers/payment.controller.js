@@ -202,14 +202,28 @@ exports.bulkUploadPayments = async (req, res) => {
     const employees = await Member.find({ employeeId: { $in: uniqueEmployeeIds } }).lean();
     const employeeMap = new Map(employees.map(e => [e.employeeId, e]));
 
-    // Bulk fetch all loans for non-contribution payments
+    // Bulk fetch all loans for non-contribution payments.
+    // Payments with an explicit Loan ID are matched by that ID; the rest fall back to employee + loan type.
     const nonContributionPayments = payments.filter(p => p.paymentType !== 'Contribution');
-    const loanQueries = nonContributionPayments.map(p => ({
-      employeeId: p.employeeId,
-      loanType: p.paymentType
-    }));
-    
-    const loans = await Loan.find({ $or: loanQueries }).lean();
+    const normalizeLoanId = (loanId) => {
+      if (loanId === undefined || loanId === null) return null;
+      const trimmed = String(loanId).trim();
+      return trimmed && trimmed !== '-' ? trimmed.padStart(6, '0') : null;
+    };
+    const explicitLoanIds = [...new Set(nonContributionPayments.map(p => normalizeLoanId(p.loanId)).filter(Boolean))];
+    const fallbackQueries = nonContributionPayments
+      .filter(p => !normalizeLoanId(p.loanId))
+      .map(p => ({ employeeId: p.employeeId, loanType: p.paymentType }));
+
+    const loanQueries = [];
+    if (explicitLoanIds.length > 0) loanQueries.push({ loanId: { $in: explicitLoanIds } });
+    loanQueries.push(...fallbackQueries);
+
+    const loans = loanQueries.length > 0
+      ? await Loan.find({ $or: loanQueries }).sort({ loanDate: 1 }).lean()
+      : [];
+    const loanById = new Map(loans.map(l => [l.loanId, l]));
+    // Sorted by loanDate, so for employee + type the most recent loan wins
     const loanMap = new Map(loans.map(l => [`${l.employeeId}-${l.loanType}`, l]));
 
     const batchPayments = [];
@@ -218,7 +232,7 @@ exports.bulkUploadPayments = async (req, res) => {
     // Process all payments
     for (let i = 0; i < payments.length; i++) {
       const paymentData = payments[i];
-      const { employeeId, paymentType, amountPaid, paymentDate, paymentId, isFullPayment, interestRebate } = paymentData;
+      const { employeeId, paymentType, amountPaid, paymentDate, paymentId, isFullPayment, interestRebate, loanId: rawLoanId } = paymentData;
       const isContribution = paymentType === 'Contribution';
 
       // Validate required fields
@@ -251,16 +265,32 @@ exports.bulkUploadPayments = async (req, res) => {
       // Get loan data if not a contribution
       let loan = null;
       if (!isContribution) {
-        loan = loanMap.get(`${employeeId}-${paymentType}`);
+        const requestedLoanId = normalizeLoanId(rawLoanId);
+        let loanError = null;
 
-        if (!loan) {
+        if (requestedLoanId) {
+          loan = loanById.get(requestedLoanId);
+          if (!loan) {
+            loanError = `Loan ID ${requestedLoanId} not found`;
+          } else if (loan.employeeId !== employeeId) {
+            loanError = `Loan ID ${requestedLoanId} belongs to employee ${loan.employeeId}, not ${employeeId}`;
+          } else if (String(loan.loanType) !== String(paymentType)) {
+            loanError = `Loan ID ${requestedLoanId} is loan type ${loan.loanType}, not ${paymentType}`;
+          }
+        } else {
+          loan = loanMap.get(`${employeeId}-${paymentType}`);
+          if (!loan) loanError = 'Loan not found for this employee and payment type';
+        }
+
+        if (loanError) {
           results.errors.push({
             row: i + 1,
             employeeId,
+            loanId: requestedLoanId || undefined,
             paymentId,
             paymentType,
             amountPaid,
-            message: 'Loan not found for this employee and payment type'
+            message: loanError
           });
           results.failed++;
           continue;
