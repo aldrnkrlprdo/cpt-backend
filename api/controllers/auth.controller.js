@@ -21,7 +21,9 @@ const generateTokens = (user) => {
 };
 
 exports.register = async (req, res) => {
-  const { firstName, lastName, username, email, password, role, status } = req.body;
+  // role/status are intentionally ignored: public sign-ups are always regular users.
+  // Admins create privileged accounts through the admin-only /api/users endpoint.
+  const { firstName, lastName, username, email, password } = req.body;
 
   try {
     await connectDB(); // ✅ ensure DB connection
@@ -40,8 +42,8 @@ exports.register = async (req, res) => {
       username,
       email,
       password: hashedPassword,
-      role,
-      status
+      role: 'user',
+      status: 'active'
     });
 
     const { accessToken, refreshToken } = generateTokens(user);
